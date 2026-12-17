@@ -269,8 +269,52 @@ function useEmptyProjection() {
 }
 
 function useRequestRecords(useTrajectory) {
-	const reader = typeof useTrajectory === "function" ? useTrajectory : useEmptyTrajectory;
-	return reader((snapshot) => snapshot.requests);
+  const reader = typeof useTrajectory === "function" ? useTrajectory : useEmptyTrajectory;
+  return reader((snapshot) => snapshot.requests);
+}
+
+function historyUrl(sessionId) {
+  return "/session-meter/history?sessionId=" + encodeURIComponent(String(sessionId));
+}
+
+function historyRequestsFrom(payload, sessionId) {
+  if (!payload || payload.ok !== true || payload.sessionId !== sessionId || !Array.isArray(payload.requests)) return null;
+  return payload.requests;
+}
+
+// DSH only keeps a window of trajectory events in the browser after reload.
+// The host reads the complete log so older peak/off-peak requests stay priced
+// at the window they actually happened in. On failure keep the old behavior.
+function useSessionRequestHistory(sessionId, tokenStamp) {
+  const [snapshot, setSnapshot] = React.useState(null);
+  const enabled = typeof fetch === "function" && typeof sessionId === "string" && sessionId.length > 0;
+  React.useEffect(() => {
+    if (!enabled) return undefined;
+    let cancelled = false;
+    const controller = typeof AbortController === "function" ? new AbortController() : undefined;
+    const timer = controller === undefined ? undefined : setTimeout(() => controller.abort(), 5000);
+    const options = { credentials: "same-origin", headers: { accept: "application/json" } };
+    if (controller !== undefined) options.signal = controller.signal;
+    (async () => {
+      try {
+        const response = await fetch(historyUrl(sessionId), options);
+        if (!response || response.ok !== true) return;
+        const requests = historyRequestsFrom(await response.json(), sessionId);
+        if (!cancelled && requests !== null) setSnapshot({ sessionId, tokenStamp, requests });
+      } catch {
+        // The trajectory fallback remains available when the host route is absent.
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (controller !== undefined) controller.abort();
+    };
+  }, [enabled, sessionId, tokenStamp]);
+  if (snapshot && snapshot.sessionId === sessionId) return snapshot.requests;
+  return null;
 }
 
 const BALANCE_FETCH_TIMEOUT_MS = 8000;
@@ -279,10 +323,13 @@ const BALANCE_FETCH_TIMEOUT_MS = 8000;
 function SessionMeter(props) {
 	const t = props.t;
 	const readProjection = typeof props.useProjection === "function" ? props.useProjection : useEmptyProjection;
-	const usage = readProjection("tokenUsage");
-	const selection = readProjection("modelSelection");
-	const pressure = readProjection("contextPressure");
-	const requests = useRequestRecords(props.useTrajectory);
+  const usage = readProjection("tokenUsage");
+  const selection = readProjection("modelSelection");
+  const pressure = readProjection("contextPressure");
+  const trajectoryRequests = useRequestRecords(props.useTrajectory);
+  const tokens = totalBilledTokens(usage);
+  const historyRequests = useSessionRequestHistory(props.sessionId, tokens);
+  const requests = historyRequests ?? trajectoryRequests;
 	const [now, setNow] = React.useState(() => Date.now());
 	const [liveRevision, setLiveRevision] = React.useState(0);
 	const [open, setOpen] = React.useState(false);
@@ -411,8 +458,7 @@ function SessionMeter(props) {
 		if (updated !== ledger) setLedger(updated);
 	}, [breakdown.datedCosts, open, props.sessionId]);
 
-	const tokens = totalBilledTokens(usage);
-	const flip = nextFlipAt(now);
+  const flip = nextFlipAt(now);
 	const fill = contextFill(pressure);
 	// Pinned-rate cache savings computed inside costBreakdown so crossing 09:00/18:00
 	// never double-jumps historical savings.

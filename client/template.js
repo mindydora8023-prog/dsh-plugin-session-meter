@@ -83,6 +83,8 @@ window.__ModuleLoader__.load({
 			liveSubscribe,
 			bucketsOf,
 			modelOfRequest,
+			historyUrl,
+			historyRequestsFrom,
 			costBreakdown,
 			breakdownKey,
 			inputStamp,

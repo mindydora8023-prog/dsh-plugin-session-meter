@@ -204,6 +204,15 @@ test('one durable TokenUsage maps onto the four billing buckets', () => {
 	assert.equal(I.bucketsOf({ inputTokens: 0, outputTokens: 0 }), undefined, 'an empty sample is not a billable row');
 });
 
+test('history route URL and payload acceptance are scoped to the current session', () => {
+	assert.equal(I.historyUrl('session-a/b'), '/session-meter/history?sessionId=session-a%2Fb');
+	const requests = [{ turn: 1, step: 1, startedAt: 1000, usage: { inputTokens: 1 } }];
+	assert.equal(I.historyRequestsFrom({ ok: true, sessionId: 'session-a', requests }, 'session-a'), requests);
+	assert.equal(I.historyRequestsFrom({ ok: true, sessionId: 'session-b', requests }, 'session-a'), null);
+	assert.equal(I.historyRequestsFrom({ ok: false, sessionId: 'session-a', requests }, 'session-a'), null);
+	assert.equal(I.historyRequestsFrom({ ok: true, sessionId: 'session-a', requests: null }, 'session-a'), null);
+});
+
 test('a request carries the model that actually served it', () => {
 	const settled = { providerMetadata: { provider: 'deepseek-account', model: 'deepseek-flash' } };
 	assert.deepEqual(I.modelOfRequest(settled), { provider: 'deepseek-account', model: 'deepseek-flash' });
@@ -1808,4 +1817,3 @@ test('the breakdown lists each model as its own block with the buckets', () => {
 	assert.equal(lines[2].includes(I.zh.cacheRead), true);
 	assert.equal(lines.length, 3);
 });
-

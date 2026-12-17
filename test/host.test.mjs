@@ -17,6 +17,7 @@ import test from 'node:test';
 
 import { apply } from '../lib/index.js';
 import { fetchJson } from '../lib/catalog-store.js';
+import { summarizeSessionRequests } from '../lib/routes.js';
 
 const CATALOG = {
   openai: { models: { 'gpt-6-sol': { cost: { input: 2, output: 10, cache_read: 0.2 } } } },
@@ -67,7 +68,7 @@ async function withUpstream(body, options = {}) {
 
 /** Minimal Cordis context: records effects (with their disposers) and the inject callback. */
 function fakeContext() {
-  const captured = { route: undefined, injectCallback: undefined, disposers: [] };
+  const captured = { route: undefined, routes: {}, injectCallback: undefined, injectCallbacks: {}, disposers: [] };
   const ctx = {
     logger: { warn() {} },
     effect(factory) {
@@ -81,8 +82,9 @@ function fakeContext() {
       return undefined;
     },
     inject(deps, callback) {
-      assert.deepEqual(deps, ['webServer']);
-      captured.injectCallback = callback;
+      const key = deps.join(',');
+      captured.injectCallbacks[key] = callback;
+      if (key === 'webServer') captured.injectCallback = callback;
     },
   };
   return { ctx, captured };
@@ -105,6 +107,7 @@ function attach(captured) {
     get: () => ({
       register(spec) {
         captured.route = spec;
+        captured.routes[spec.path] = spec;
         return () => {};
       },
     }),
@@ -626,4 +629,77 @@ test('catalog downloads cap body bytes and omit configured URL secrets from HTTP
   }));
   await assert.rejects(fetchJson('https://fixture.invalid/catalog', 1000), { status: 413 });
   assert.equal(cancelled, true);
+});
+
+test('complete session history keeps each request model, start time, and usage without message content', () => {
+  const peak = Date.UTC(2026, 11, 16, 9, 30);
+  const offPeak = Date.UTC(2026, 11, 16, 10, 30);
+  const events = [
+    { type: 'step/start', time: peak, data: { turn: 1, step: 1 } },
+    { type: 'request/header', time: peak, data: { header: { config: { provider: 'magpie', model: 'wandapi/deepseek-flash' } } } },
+    { type: 'assistant/message', time: peak + 1000, data: {
+      turn: 1, step: 1, message: { role: 'assistant', content: ['PRIVATE'], source: { kind: 'model', provider: 'magpie', model: 'wandapi/deepseek-flash' } },
+      usage: { inputTokens: 1000000, outputTokens: 1000, cacheReadTokens: 2000000, cacheWriteTokens: 0 },
+    } },
+    { type: 'assistant/message', time: peak + 2000, data: {
+      turn: 1, step: 1, message: { role: 'assistant', content: ['PRIVATE'] },
+      usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    } },
+    { type: 'step/start', time: offPeak, data: { turn: 2, step: 1 } },
+    { type: 'request/header', time: offPeak, data: { header: { config: { provider: 'deepseek-account', model: 'deepseek-flash' } } } },
+    { type: 'assistant/message', time: offPeak + 1000, data: {
+      turn: 2, step: 1, message: { role: 'assistant', content: ['PRIVATE'], source: { kind: 'model', provider: 'deepseek-account', model: 'deepseek-flash' } },
+      usage: { inputTokens: 500, outputTokens: 200, cacheReadTokens: 3000, cacheWriteTokens: 4 },
+    } },
+  ];
+  const requests = summarizeSessionRequests(events);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], {
+    turn: 1, step: 1, startedAt: peak,
+    usage: { inputTokens: 1000000, outputTokens: 1000, cacheReadTokens: 2000000, cacheWriteTokens: 0 },
+    providerMetadata: { provider: 'magpie', model: 'wandapi/deepseek-flash' },
+  });
+  assert.deepEqual(requests[1], {
+    turn: 2, step: 1, startedAt: offPeak,
+    usage: { inputTokens: 500, outputTokens: 200, cacheReadTokens: 3000, cacheWriteTokens: 4 },
+    providerMetadata: { provider: 'deepseek-account', model: 'deepseek-flash' },
+  });
+  assert.equal(JSON.stringify(requests).includes('PRIVATE'), false);
+});
+
+test('history route reads the complete log through sessionQuery with loopback and origin guards', async () => {
+  const events = [
+    { type: 'step/start', time: 1000, data: { turn: 1, step: 1 } },
+    { type: 'assistant/message', time: 1500, data: { turn: 1, step: 1, usage: { inputTokens: 10, outputTokens: 2 } } },
+  ];
+  let seen;
+  await withPlugin(async (captured) => {
+    attach(captured);
+    const onQuery = captured.injectCallbacks['sessionQuery'];
+    assert.equal(typeof onQuery, 'function');
+    onQuery({ get: name => name === 'sessionQuery' ? {
+      async readSession(id) { seen = id; return { events }; },
+    } : undefined });
+    const route = captured.routes['/session-meter/history'];
+    assert.equal(route.kind, 'exact');
+    const res = fakeResponse();
+    await route.handler({
+      method: 'GET',
+      url: '/session-meter/history?sessionId=session-abc',
+      socket: { remoteAddress: '127.0.0.1' },
+    }, res);
+    assert.equal(res.statusCode, 200, res.body());
+    assert.equal(seen, 'session-abc');
+    const payload = JSON.parse(res.body());
+    assert.equal(payload.ok, true);
+    assert.deepEqual(payload.requests, [{ turn: 1, step: 1, startedAt: 1000, usage: {
+      inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0,
+    } }]);
+    const bad = fakeResponse();
+    await route.handler({ method: 'GET', url: '/session-meter/history?sessionId=../x', socket: { remoteAddress: '127.0.0.1' } }, bad);
+    assert.equal(bad.statusCode, 400);
+    const remote = fakeResponse();
+    await route.handler({ method: 'GET', url: '/session-meter/history?sessionId=session-abc', socket: { remoteAddress: '192.0.2.10' } }, remote);
+    assert.equal(remote.statusCode, 403);
+  });
 });

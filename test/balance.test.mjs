@@ -136,6 +136,7 @@ test('the mounted route requires a loopback socket and pins its credential desti
   apply({
     effect(factory) { disposers.push(factory()) },
     get(name) {
+      if (name === 'sessionQuery') return undefined
       assert.equal(name, 'webServer')
       return { register(spec) { routes.set(spec.path, spec.handler) } }
     },
